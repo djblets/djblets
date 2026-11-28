@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 import uuid
 import weakref
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
+
+from django.conf import settings
+from django.test import override_settings
 
 from djblets.extensions.extension import ExtensionInfo
 from djblets.extensions.manager import (ExtensionManager,
@@ -112,9 +118,39 @@ class ExtensionTestCaseMixin(MixinParent):
     #: The extension manager instance.
     extension_mgr: ExtensionManager | None
 
+    #: The static root set up for the test.
+    #:
+    #: Version Added:
+    #:     7.0.7
+    _static_root: str
+
+    #: The settings override used during the test.
+    #:
+    #: Version Added:
+    #:     7.0.7
+    _settings_override: override_settings
+
     def setUp(self) -> None:
         """Set up the test case."""
         super().setUp()
+
+        # Install extension media into a private directory. The shared
+        # STATIC_ROOT can be wiped by other test processes running in parallel.
+        # Everything else is linked from the real STATIC_ROOT, so other static
+        # files still resolve.
+        orig_static_root = settings.STATIC_ROOT
+        static_root = tempfile.mkdtemp()
+        self._static_root = static_root
+
+        if orig_static_root and os.path.isdir(orig_static_root):
+            for name in os.listdir(orig_static_root):
+                if name != 'ext':
+                    os.symlink(os.path.join(orig_static_root, name),
+                               os.path.join(static_root, name))
+
+        settings_override = override_settings(STATIC_ROOT=static_root)
+        settings_override.enable()
+        self._settings_override = settings_override
 
         self.extension_mgr = self.get_extension_manager()
 
@@ -137,6 +173,9 @@ class ExtensionTestCaseMixin(MixinParent):
         super().tearDown()
 
         self.reset_extensions()
+
+        shutil.rmtree(self._static_root, ignore_errors=True)
+        self._settings_override.disable()
 
     def reset_extensions(self) -> None:
         """Unregister and clean up all extensions and extension managers.
