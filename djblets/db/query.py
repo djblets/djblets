@@ -3,21 +3,31 @@
 from __future__ import annotations
 
 import functools
+import json
+import logging
 import re
 from copy import deepcopy
 from typing import Any, TYPE_CHECKING
 
-from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
+from django.core.exceptions import (EmptyResultSet,
+                                    MultipleObjectsReturned,
+                                    ObjectDoesNotExist)
+from django.db import connections, transaction
 from django.db.models.manager import Manager
 from django.db.models.query_utils import Q
 from djblets.util.symbols import UNSET, Unsettable
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from typing import TypeVar
 
-    from django.db.models import Model
+    from django.db.backends.base.base import BaseDatabaseWrapper
+    from django.db.models import Model, QuerySet
 
     _TModel = TypeVar('_TModel', bound=Model)
+
+
+logger = logging.getLogger(__name__)
 
 
 class LocalDataQuerySet(object):
@@ -187,6 +197,346 @@ class LocalDataQuerySet(object):
 
             if match == return_matches:
                 yield item
+
+
+def get_estimated_count(
+    queryset: QuerySet[Any],
+) -> int:
+    """Return an estimated row count for a queryset.
+
+    This provides an inexpensive way of getting a row count for a queryset
+    without performing a ``COUNT(*)``. It has the advantage of utilizing
+    information the query planner will compute without having to run the
+    actual query, which can be orders of magnitude faster for filtered
+    queries where indexes may not be available.
+
+    The tradeoff is that the result is never guaranteed to be accurate.
+    It may be based on a previously-computed and cached value that no
+    longer reflects reality. It may also significantly over-estimate based
+    on the database and the query (e.g. when using ``GROUP BY`` or
+    ``DISTINCT`` on MySQL/MariaDB). It should only be used when an accurate
+    count is not strictly required.
+
+    Estimates are possible on MySQL/MariaDB and Postgres. On SQLite, an
+    exact count will be returned instead, which may not be as performant
+    but is generally fine given that SQLite is typically only used for
+    development.
+
+    Version Added:
+        7.0
+
+    Args:
+        queryset (django.db.models.QuerySet):
+            The queryset to estimate a row count for.
+
+    Returns:
+        int:
+        The estimated row count for the queryset.
+    """
+    # If the queryset is ordered or sliced, we want to reset that state so
+    # we don't end up with any inconsistent results.
+    queryset = queryset.all()
+    queryset.query.clear_limits()
+    queryset.query.clear_ordering(force=True)
+
+    db = queryset.db
+    connection = connections[db]
+    vendor = connection.vendor
+    count: (int | None) = None
+
+    if vendor == 'postgresql':
+        estimate_func = _get_estimated_count_postgresql
+    elif vendor == 'mysql':
+        estimate_func = _get_estimated_count_mysql
+    else:
+        estimate_func = None
+
+    if estimate_func is not None:
+        try:
+            sql, params = queryset.query.get_compiler(using=db).as_sql()
+        except EmptyResultSet:
+            # The query's constructed in a way that will guarantee no
+            # results (such as a .none() call, or pk__in=[]). Return an
+            # explicit 0 instead of treating this as an error.
+            return 0
+
+        try:
+            # Make sure this runs in a savepoint. We don't want a failure
+            # of any kind to break the current transaction. We want to make
+            # sure our fallback is hit.
+            with transaction.atomic(using=db):
+                count = estimate_func(
+                    connection=connection,
+                    sql=sql,
+                    params=params,
+                )
+        except Exception as e:
+            # If anything goes wrong, fall back to an exact query and log
+            # what happened.
+            logger.exception('Unable to determine an estimated row count '
+                             'for query %s: %s',
+                             sql, e)
+
+    if count is None:
+        count = queryset.count()
+
+    return count
+
+
+def _get_explain_result(
+    *,
+    connection: BaseDatabaseWrapper,
+    sql: str,
+    params: Sequence[Any],
+    explain: str,
+) -> Any:
+    """Return the results from an EXPLAIN statement for a query.
+
+    Version Added:
+        7.0
+
+    Args:
+        connection (django.db.backends.base.base.BaseDatabaseWrapper):
+            The database connection to query.
+
+        sql (str):
+            The SQL for the query to explain.
+
+        params (list):
+            The parameters for the SQL.
+
+        explain (str):
+            The database-specific ``EXPLAIN`` statement to execute.
+
+    Returns:
+        object:
+        The database-specific result of the row fetch.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(f'{explain} {sql}', params)
+        return cursor.fetchone()[0]
+
+
+def _get_estimated_count_postgresql(
+    *,
+    connection: BaseDatabaseWrapper,
+    sql: str,
+    params: Sequence[Any],
+) -> int | None:
+    """Return an estimated row count for a queryset on PostgreSQL.
+
+    This performs an ``EXPLAIN (FORMAT JSON)`` for the query and fetches the
+    estimated row count from the results.
+
+    Version Added:
+        7.0
+
+    Args:
+        connection (django.db.backends.base.base.BaseDatabaseWrapper):
+            The database connection to query.
+
+        sql (str):
+            The SQL for the query to estimate.
+
+        params (list):
+            The parameters for the SQL.
+
+    Returns:
+        int:
+        The estimated row count, or ``None`` if one couldn't be computed.
+    """
+    result = _get_explain_result(
+        connection=connection,
+        explain='EXPLAIN (FORMAT JSON)',
+        params=params,
+        sql=sql,
+    )
+
+    # The Postgres database backend may return a parsed JSON result or it
+    # may require parsing. If it requires parsing, we should get a string.
+    if isinstance(result, str):
+        result = json.loads(result)
+
+    plan_rows = result[0]['Plan']['Plan Rows']
+
+    return max(0, round(plan_rows))
+
+
+def _get_estimated_count_mysql(
+    *,
+    connection: BaseDatabaseWrapper,
+    sql: str,
+    params: Sequence[Any],
+) -> int | None:
+    """Return an estimated row count for a queryset on MySQL/MariaDB.
+
+    This performs an ``EXPLAIN FORMAT=JSON`` for the query and fetches the
+    estimated row count from the results.
+
+    Version Added:
+        7.0
+
+    Args:
+        connection (django.db.backends.base.base.BaseDatabaseWrapper):
+            The database connection to query.
+
+        sql (str):
+            The SQL for the query to estimate.
+
+        params (list):
+            The parameters for the SQL.
+
+    Returns:
+        int:
+        The estimated row count, or ``None`` if it couldn't be
+        determined.
+    """
+    result = json.loads(_get_explain_result(
+        connection=connection,
+        explain='EXPLAIN FORMAT=JSON',
+        params=params,
+        sql=sql,
+    ))
+
+    # Parse the estimated count from the results. MySQL and MariaDB have
+    # different formats for these.
+    query_block = result['query_block']
+
+    if getattr(connection, 'mysql_is_mariadb', False):
+        rows = _find_mariadb_explain_row_estimate(query_block)
+    else:
+        rows = _find_mysql_explain_row_estimate(query_block)
+
+    if rows is None:
+        logger.debug(
+            'Could not compute an estimated query result count for the '
+            'MySQL backend. Falling back to COUNT(*). Saw the following '
+            'keys in the result: %r',
+            list(query_block.keys()),
+        )
+
+        return None
+
+    # The result will have come back as a float, so round it and handle any
+    # weirdness like negative values.
+    return max(0, round(rows))
+
+
+def _find_mysql_explain_row_estimate(
+    query_block: Mapping[str, Any],
+) -> float | None:
+    """Return an estimated row count from a MySQL EXPLAIN.
+
+    This is specific to MySQL. MariaDB has a different format, handled by
+    :py:func:`_find_mariadb_explain_row_estimate`.
+
+    This takes the output of ``EXPLAIN FORMAT=JSON`` and walks the output,
+    returning the estimated row count. This is a float, since ``EXPLAIN``
+    may return a number with a decimal point.
+
+    If the row count can't be returned, this will return ``None``.
+
+    Version Added:
+        7.0
+
+    Args:
+        query_block (dict):
+            A ``query_block`` (or nested join/table entry) from a MySQL
+            ``EXPLAIN FORMAT=JSON`` result.
+
+    Returns:
+        float:
+        The row estimate, or ``None`` if it couldn't be found.
+    """
+    if table := query_block.get('table'):
+        # First check rows_produced_per_join, which is the estimated number
+        # of rows factored in post-filter.
+        #
+        # If not found, it will check rows_examined_per_scan, which is the
+        # number of rows expected to be read by the storage engine without
+        # any filters applied.
+        #
+        # rows_produced_per_join should probably always be here, so this is
+        # precautionary.
+        for key in ('rows_produced_per_join',
+                    'rows_examined_per_scan'):
+            if (rows := table.get(key)) is not None:
+                return float(rows)
+
+    # We didn't find it in that data, so prepare to recurse.
+    if nested_loop := query_block.get('nested_loop'):
+        # The last entry accounts for the cumulative effect of all
+        # preceding joins.
+        return _find_mysql_explain_row_estimate(nested_loop[-1])
+
+    for key in ('duplicates_removal',
+                'grouping_operation',
+                'ordering_operation'):
+        if nested_block := query_block.get(key):
+            return _find_mysql_explain_row_estimate(nested_block)
+
+    return None
+
+
+def _find_mariadb_explain_row_estimate(
+    query_block: Mapping[str, Any],
+) -> float | None:
+    """Return an estimated row count from a MariaDB EXPLAIN.
+
+    This takes the output of ``EXPLAIN FORMAT=JSON`` and walks the output,
+    returning the estimated row count. This is a float, since the estimate
+    is computed from the row count and the filtered percentage.
+
+    If the row count can't be returned, this will return ``None``.
+
+    Version Added:
+        7.0
+
+    Args:
+        query_block (dict):
+            A ``query_block`` (or nested join/table entry) from a MariaDB
+            ``EXPLAIN FORMAT=JSON`` result.
+
+    Returns:
+        float:
+        The row estimate, or ``None`` if it couldn't be found.
+    """
+    if table := query_block.get('table'):
+        # MariaDB doesn't have rows_produced_per_join. Instead, it gives us
+        # the number of rows it expects to read and the percentage of those
+        # expected to make it past the filters.
+        if (rows := table.get('rows')) is not None:
+            filtered = table.get('filtered', 100)
+
+            return float(rows) * float(filtered) / 100
+
+    if nested_loop := query_block.get('nested_loop'):
+        # Unlike MySQL, MariaDB doesn't give us a running total for the join.
+        # Each table's estimate is the number of rows it expects to match
+        # for every row coming from the tables before it. So if the first
+        # table gives us 100 rows and the next matches 3 for each of those,
+        # we'll end up with 300. Multiplying them all together gets us the
+        # estimate for the whole join.
+        total = 1.0
+
+        for entry in nested_loop:
+            rows = _find_mariadb_explain_row_estimate(entry)
+
+            if rows is None:
+                return None
+
+            total *= rows
+
+        return total
+
+    for key in ('block-nl-join',
+                'filesort',
+                'read_sorted_file',
+                'temporary_table'):
+        if nested_block := query_block.get(key):
+            return _find_mariadb_explain_row_estimate(nested_block)
+
+    return None
 
 
 def get_object_or_none(
