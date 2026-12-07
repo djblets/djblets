@@ -101,7 +101,7 @@ class ExtensionsMiddleware(MiddlewareMixin):
                     # Check again, since another thread may have already
                     # reloaded.
                     if extension_manager.is_expired():
-                        extension_manager.load(full_reload=True)
+                        extension_manager.load()
 
 
 class ExtensionsMiddlewareRunner(MiddlewareMixin):
