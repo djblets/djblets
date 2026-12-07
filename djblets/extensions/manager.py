@@ -24,7 +24,6 @@ from django.apps.registry import apps
 from django.conf import LazySettings, settings
 from django.contrib.admin.sites import AdminSite
 from django.core.files import locks
-from django.db import IntegrityError
 from django.urls import include, path, reverse
 from django.utils.module_loading import module_has_submodule
 from django.utils.translation import gettext as _
@@ -1261,16 +1260,15 @@ class ExtensionManager:
             # extensions.
             for class_name, ext_name in registrations_to_create:
                 if class_name not in found_registrations:
-                    try:
-                        registered_ext = RegisteredExtension.objects.create(
-                            class_name=class_name,
-                            enabled=class_name in enabled_by_default,
-                            name=ext_name)
-                    except IntegrityError:
-                        # An entry was created since we last looked up
-                        # anything. Fetch it from the database.
-                        registered_ext = RegisteredExtension.objects.get(
-                            class_name=class_name)
+                    # Another process may have registered this since we last
+                    # looked, so fetch it if it now exists.
+                    registered_ext = RegisteredExtension.objects.get_or_create(
+                        class_name=class_name,
+                        defaults={
+                            'enabled': class_name in enabled_by_default,
+                            'name': ext_name,
+                        },
+                    )[0]
 
                     found_registrations[class_name] = registered_ext
 

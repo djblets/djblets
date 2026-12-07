@@ -16,7 +16,8 @@ import kgb
 from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import connection
+from django.db import connection, transaction
+from django.db.models import Q
 from django.template import Context, Template, TemplateSyntaxError
 from django.test.utils import override_settings
 from django_assert_queries import assert_queries
@@ -287,11 +288,16 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         self.assertFalse(RegisteredExtension.objects.exists())
 
         # Perform a scan with an extension that has never been registered.
-        # This should fetch all registrations once, and then create the new
-        # one.
+        # This should fetch all registrations once, check for the new one,
+        # and then create it.
         queries: list[ExpectedQuery] = [
             {
                 'model': RegisteredExtension,
+            },
+            {
+                'model': RegisteredExtension,
+                'where': Q(class_name=f'{__name__}.MyTestExtension'),
+                'limit': 21,  # Django default that may change.
             },
             {
                 'model': RegisteredExtension,
@@ -317,6 +323,51 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
             },
         )
         self.assertEqual(extension_mgr._extension_instances, {})
+
+    def test_load_with_new_extension_newly_registered_in_db(self) -> None:
+        """Testing ExtensionManager.load with a newly-discovered extension
+        registered by another process during the load
+        """
+        extension_mgr = self.extension_mgr
+        assert extension_mgr is not None
+
+        self.assertFalse(RegisteredExtension.objects.exists())
+
+        # Simulate another process registering the extension after we've
+        # fetched the registrations, but before we create the new one.
+        @self.spy_for(extension_mgr._get_enabled_by_default_extension_ids)
+        def _get_enabled_by_default_extension_ids(
+            _self: ExtensionManager,
+        ) -> set[str]:
+            RegisteredExtension.objects.create(
+                class_name=MyTestExtension.id,
+                enabled=True,
+                name=self.extension_package_name,
+            )
+
+            return set()
+
+        with transaction.atomic():
+            with self.scanned_extensions([MyTestExtension]):
+                extension_mgr.load()
+
+            # The transaction should still be usable.
+            registration = RegisteredExtension.objects.get()
+
+        self.assertEqual(registration.class_name, MyTestExtension.id)
+        self.assertTrue(registration.enabled)
+        self.assertEqual(MyTestExtension.registration, registration)
+
+        self.assertEqual(
+            extension_mgr._extension_classes,
+            {
+                MyTestExtension.id: MyTestExtension,
+            },
+        )
+        self.assertEqual(
+            list(extension_mgr._extension_instances),
+            [MyTestExtension.id],
+        )
 
     def test_load_with_removed_extension(self) -> None:
         """Testing ExtensionManager.load with an extension no longer available
