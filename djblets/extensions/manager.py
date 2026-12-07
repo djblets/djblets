@@ -1714,6 +1714,14 @@ class ExtensionManager:
 
         extension_initialized.send_robust(
             self,
+            extension=extension,
+
+            # This is a legacy argument and is deprecated as of Djblets 6.2.
+            # Despite its name, this is an extension instance, not a class.
+            # New code should use ``extension``.
+            #
+            # There are no plans to remove this, but it's harmless to keep
+            # around for legacy listeners.
             ext_class=extension,
         )
 
@@ -1913,7 +1921,18 @@ class ExtensionManager:
 
         extension.info.enabled = False
 
-        extension_uninitialized.send_robust(self, ext_class=extension)
+        extension_uninitialized.send_robust(
+            self,
+            extension=extension,
+
+            # This is a legacy argument and is deprecated as of Djblets 6.2.
+            # Despite its name, this is an extension instance, not a class.
+            # New code should use ``extension``.
+            #
+            # There are no plans to remove this, but it's harmless to keep
+            # around for legacy listeners.
+            ext_class=extension,
+        )
 
         del self._extension_instances[extension.id]
         extension.__class__.instance = None

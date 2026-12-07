@@ -21,23 +21,51 @@ extension_enabled = Signal()
 
 #: A signal fired when an extension is initialized.
 #:
-#: Args:
-#:     extension (type):
-#:         The extension class that was initialized.
+#: Version Changed:
+#:     6.2:
+#:     Added the ``extension`` argument.
+#:     * Deprecated the ``ext_class`` argument.
 #:
-#:         This will be a subclass of
-#:         :py:class:`djblets.extensions.extension.Extension`.
+#: Args:
+#:     extension (djblets.extensions.extension.Extension):
+#:         The extension instance that was initialized.
+#:
+#:         Version Added:
+#:             6.2
+#:
+#:     ext_class (djblets.extensions.extension.Extension):
+#:         The extension instance that was initialized.
+#:
+#:         Deprecated:
+#:             6.2:
+#:             This was improperly-named, and replaced by ``extension``.
+#:             There are no current plans to remove this, but signal
+#:             handlers should use the new argument instead.
 extension_initialized = Signal()
 
 
 #: A signal fired when an extension is uninitialized.
 #:
-#: Args:
-#:     extension (type):
-#:         The extension class that was uninitialized.
+#: Version Changed:
+#:     6.2:
+#:     * Added the ``extension`` argument.
+#:     * Deprecated the ``ext_class`` argument.
 #:
-#:         This will be a subclass of
-#:         :py:class:`djblets.extensions.extension.Extension`.
+#: Args:
+#:     extension (djblets.extensions.extension.Extension):
+#:         The extension instance that was initialized.
+#:
+#:         Version Added:
+#:             6.2
+#:
+#:     ext_class (djblets.extensions.extension.Extension):
+#:         The extension instance that was uninitialized.
+#:
+#:         Deprecated:
+#:             6.2:
+#:             This was improperly-named, and replaced by ``extension``.
+#:             There are no current plans to remove this, but signal
+#:             handlers should use the new argument instead.
 extension_uninitialized = Signal()
 
 
