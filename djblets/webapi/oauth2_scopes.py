@@ -15,8 +15,8 @@ from django.utils.translation import gettext as _
 from oauth2_provider.settings import oauth2_settings
 
 from djblets.extensions.manager import get_extension_managers
-from djblets.extensions.signals import (extension_enabled,
-                                        extension_disabled)
+from djblets.extensions.signals import (extension_initialized,
+                                        extension_uninitialized)
 from djblets.webapi.resources.mixins.oauth2_tokens import (
     ResourceOAuth2TokenMixin)
 
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import (ItemsView, Iterable, Iterator, KeysView,
                                  ValuesView)
 
+    from djblets.extensions.extension import Extension
     from djblets.webapi.resources.base import WebAPIResource
 
 
@@ -334,15 +335,19 @@ class ExtensionEnabledWebAPIScopeDictionary(WebAPIScopeDictionary):
         super(ExtensionEnabledWebAPIScopeDictionary, self).__init__(*args,
                                                                     **kwargs)
 
-        extension_enabled.connect(self._on_extension_enabled)
-        extension_disabled.connect(self._on_extension_disabled)
+        extension_initialized.connect(self._on_extension_initialized)
+        extension_uninitialized.connect(self._on_extension_uninitialized)
 
         for manager in get_extension_managers():
             for extension in manager.get_enabled_extensions():
-                self._on_extension_enabled(extension=extension)
+                self._on_extension_initialized(extension=extension)
 
-    def _on_extension_enabled(self, extension, **kwargs):
-        """Traverse an extensions resource trees when it is enabled.
+    def _on_extension_initialized(
+        self,
+        extension: Extension,
+        **kwargs,
+    ) -> None:
+        """Traverse an extensions resource trees when it is initialized.
 
         Args:
             extension (djblets.extensions.extension.Extension):
@@ -355,12 +360,16 @@ class ExtensionEnabledWebAPIScopeDictionary(WebAPIScopeDictionary):
             self.resource_trees.update(extension.resources)
             self.clear()
 
-    def _on_extension_disabled(self, extension, **kwargs):
+    def _on_extension_uninitialized(
+        self,
+        extension: Extension,
+        **kwargs,
+    ) -> None:
         """Remove an extensions scopes when it is uninitialized.
 
         Args:
-            ext_class (type):
-                The extension class that was uninitialized.
+            extension (djblets.extensions.extension.Extension):
+                The extension that was uninitialized.
 
             **kwargs (dict):
                 Ignored keyword arguments from the signal.

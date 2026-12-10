@@ -1,4 +1,8 @@
+"""Common resources for extensions."""
+
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from django.core.exceptions import ObjectDoesNotExist
 from django.urls import include, path, reverse
@@ -21,6 +25,9 @@ from djblets.webapi.errors import (DOES_NOT_EXIST,
                                    PERMISSION_DENIED)
 from djblets.webapi.fields import BooleanFieldType, StringFieldType
 from djblets.webapi.resources.base import WebAPIResource
+
+if TYPE_CHECKING:
+    from djblets.extensions.extension import Extension
 
 
 class ExtensionResource(WebAPIResource):
@@ -287,11 +294,16 @@ class ExtensionResource(WebAPIResource):
 
         return links
 
-    def _attach_extension_resources(self, extension):
-        """
-        Attaches an extension's resources to /api/extensions/{extension.id}/.
-        """
+    def _attach_extension_resources(
+        self,
+        extension: Extension,
+    ) -> None:
+        """Attach an extension's resources to the API tree.
 
+        Args:
+            extension (djblets.extensions.extension.Extension):
+                The extension owning the resources.
+        """
         # Bail out if there are no resources to attach
         if not extension.resources:
             return
@@ -315,12 +327,16 @@ class ExtensionResource(WebAPIResource):
         self._dynamic_patterns.add_patterns(
             self._resource_url_patterns_map[extension])
 
-    def _unattach_extension_resources(self, extension):
-        """
-        Unattaches an extension's resources from
-        /api/extensions/{extension.id}/.
-        """
+    def _unattach_extension_resources(
+        self,
+        extension: Extension,
+    ) -> None:
+        """Detach an extension's resources from the API tree.
 
+        Args:
+            extension (djblets.extensions.extension.Extension):
+                The extension owning the resources.
+        """
         # Bail out if there are no resources for this extension
         if not extension.resources:
             return
@@ -342,18 +358,37 @@ class ExtensionResource(WebAPIResource):
         # change.
         del self._resource_url_patterns_map[extension]
 
-    def _on_extension_initialized(self, sender, ext_class=None, **kwargs):
-        """
-        Signal handler that notices when an extension has been initialized.
-        """
-        self._attach_extension_resources(ext_class)
+    def _on_extension_initialized(
+        self,
+        *,
+        extension: Extension,
+        **kwargs,
+    ) -> None:
+        """Signal handler for when the extension is initialized.
 
-    def _on_extension_uninitialized(self, sender, ext_class=None, **kwargs):
+        This will attach resources to the extension.
+
+        Args:
+            extension (djblets.extensions.extension.Extension):
+                The extension that was initialized.
         """
-        Signal handler that notices and reacts when an extension
-        has been uninitialized.
+        self._attach_extension_resources(extension)
+
+    def _on_extension_uninitialized(
+        self,
+        *,
+        extension: Extension,
+        **kwargs,
+    ) -> None:
+        """Signal handler for when the extension is uninitialized.
+
+        This will detach the resources from the extension.
+
+        Args:
+            extension (djblets.extensions.extension.Extension):
+                The extension that was uninitialized.
         """
-        self._unattach_extension_resources(ext_class)
+        self._unattach_extension_resources(extension)
 
 
 class ExtensionRootResourceMixin(object):
