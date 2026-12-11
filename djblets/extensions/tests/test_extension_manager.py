@@ -3249,6 +3249,53 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         self.assertEqual(extension_mgr1._app_extension_ids, set())
         self.assertEqual(extension_mgr2._app_extension_ids, set())
 
+    def test_enable_extension_with_unregistered_manager(self) -> None:
+        """Testing ExtensionManager.enable_extension with an extension
+        manager no longer in the list of extension managers updates the app
+        registry
+        """
+        class MyTestExtension1(Extension):
+            apps = [
+                'djblets.extensions.tests.apps.model_tests',
+            ]
+
+        # Simulate a manager that's still in use after being unregistered.
+        extension_mgr = ExtensionManager('test-unregister')
+        self.addCleanup(lambda: extension_mgr.shutdown())
+
+        popped_extension_mgr = manager_mod._extension_managers.pop(
+            id(extension_mgr),
+        )
+        self.assertIs(popped_extension_mgr, extension_mgr)
+        self.assertNotIn(extension_mgr, get_extension_managers())
+
+        stored_app_configs = apps.stored_app_configs
+        stack_size = len(stored_app_configs)
+
+        # Enable the extension. Its apps should be in the registry.
+        extension = self.setup_extension(
+            MyTestExtension1,
+            extension_mgr=extension_mgr,
+        )
+        assert extension is not None
+
+        self.assertTrue(apps.is_installed(
+            'djblets.extensions.tests.apps.model_tests',
+        ))
+        self.assertEqual(len(stored_app_configs), stack_size + 1)
+        self.assertIs(manager_mod._app_registry_configs, apps.app_configs)
+        self.assertIn(extension_mgr, manager_mod._app_registry_managers)
+
+        # Disable the extension. Our entry should be gone.
+        extension_mgr.disable_extension(extension.id)
+
+        self.assertFalse(apps.is_installed(
+            'djblets.extensions.tests.apps.model_tests',
+        ))
+        self.assertEqual(len(stored_app_configs), stack_size)
+        self.assertIsNone(manager_mod._app_registry_configs)
+        self.assertNotIn(extension_mgr, manager_mod._app_registry_managers)
+
     def test_enable_extension_with_app_error(self) -> None:
         """Testing ExtensionManager.enable_extension with an error installing
         the extension's apps restores the app registry

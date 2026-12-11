@@ -17,7 +17,7 @@ import warnings
 from contextlib import contextmanager
 from importlib import import_module, reload
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import importlib_metadata
 from django.apps.registry import apps
@@ -92,6 +92,17 @@ _app_registry_lock = threading.RLock()
 #: Version Added:
 #:     6.2
 _app_registry_configs: (Mapping[str, AppConfig] | None) = None
+
+
+#: The extension managers that have apps in the app registry.
+#:
+#: This is tracked separately from the list of registered extension managers,
+#: since a manager may still be in use after it's been unregistered (such as
+#: by unit tests that reuse a manager across tests).
+#:
+#: Version Added:
+#:     6.2
+_app_registry_managers: WeakSet[ExtensionManager] = WeakSet()
 
 
 class _ThreadBatchState(threading.local):
@@ -2481,7 +2492,13 @@ class ExtensionManager:
         Version Added:
             6.2
         """
-        _sync_shared_app_registry()
+        with _app_registry_lock:
+            if self._app_extension_ids:
+                _app_registry_managers.add(self)
+            else:
+                _app_registry_managers.discard(self)
+
+            _sync_shared_app_registry()
 
         # If in a batch, mark that an app registry sync is no longer needed.
         batch_state = self._batch_state
@@ -2934,7 +2951,7 @@ def _sync_shared_app_registry() -> None:
 
         has_extension_apps = any(
             extension_manager._app_extension_ids
-            for extension_manager in get_extension_managers()
+            for extension_manager in _app_registry_managers
         )
 
         if has_extension_apps:

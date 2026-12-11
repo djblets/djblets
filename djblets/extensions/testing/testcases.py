@@ -159,11 +159,16 @@ class ExtensionTestCaseMixin(Generic[_TExtension], MixinParent):
         """Set up the test case."""
         super().setUp()
 
+        # Keep track of the extension managers that are already registered.
+        # We're going to be micromanaging this one, and we don't want to
+        # risk removing any that might be part of the system setup or we
+        # can break an extension's unit tests.
+        self._orig_extension_managers = set(get_extension_managers())
+
         self.extension_mgr = self.get_extension_manager()
 
         self._extension_classes = weakref.WeakSet()
         self._extension_instances = weakref.WeakSet()
-        self._orig_extension_managers = set(get_extension_managers())
 
         if (extension_class := self.extension_class) is not None:
             self.extension = self.setup_extension(
@@ -235,17 +240,27 @@ class ExtensionTestCaseMixin(Generic[_TExtension], MixinParent):
                 extension_mgr.disable_extension(extension.id,
                                                 force=True)
 
-        # If the unit test created any new extension managers, remove them now.
+        # Shut down our extension manager and any new extension managers
+        # created during the test.
+        orig_extension_mgrs = self._orig_extension_managers
         new_extension_mgrs = (
-            (set(get_extension_managers()) - self._orig_extension_managers) |
-            {self.extension_mgr})
+            set(get_extension_managers()) -
+            orig_extension_mgrs
+        )
+        extension_mgrs = set(new_extension_mgrs)
 
-        for extension_mgr in new_extension_mgrs:
-            assert extension_mgr is not None
+        if (extension_mgr := self.extension_mgr) is not None:
+            extension_mgrs.add(extension_mgr)
+
+        for extension_mgr in extension_mgrs:
             extension_mgr.clear_sync_cache()
             extension_mgr.shutdown()
 
-            _extension_managers.pop(id(extension_mgr), None)
+            # Only unregister extension managers created during the test.
+            # Pre-existing ones may still be in use by the project (such as
+            # a project-wide extension manager reused across tests).
+            if extension_mgr in new_extension_mgrs:
+                _extension_managers.pop(id(extension_mgr), None)
 
         self._extension_classes = weakref.WeakSet()
         self._extension_instances = weakref.WeakSet()
