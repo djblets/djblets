@@ -1,6 +1,7 @@
 """Unit tests for djblets.extensions.views."""
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django.test.utils import override_settings
@@ -41,7 +42,19 @@ class ViewTests(ExtensionTestCaseMixin, TestCase):
                                       password='admin',
                                       email='admin@example.com')
 
-        with override_settings(ROOT_URLCONF=__name__):
+        # The admin templates reference admin static media, which isn't
+        # collected into STATIC_ROOT. Use a storage that doesn't require
+        # the files to exist.
+        storages = {
+            **settings.STORAGES,
+            'staticfiles': {
+                'BACKEND': 'django.contrib.staticfiles.storage.'
+                           'StaticFilesStorage',
+            },
+        }
+
+        with override_settings(ROOT_URLCONF=__name__,
+                               STORAGES=storages):
             self.client.login(username='admin', password='admin')
 
             # Fetch once for the CSRF token.
