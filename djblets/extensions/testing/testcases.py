@@ -5,9 +5,13 @@ from __future__ import annotations
 import uuid
 import weakref
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import Generic, TYPE_CHECKING, overload
 
-from djblets.extensions.extension import ExtensionInfo
+from housekeeping import deprecate_non_keyword_only_args
+from typing_extensions import TypeVar
+
+from djblets.deprecation import RemovedInDjblets80Warning
+from djblets.extensions.extension import Extension, ExtensionInfo
 from djblets.extensions.manager import (ExtensionManager,
                                         get_extension_managers,
                                         _extension_managers)
@@ -15,11 +19,40 @@ from djblets.extensions.models import RegisteredExtension
 from djblets.extensions.tests.base import FakeEntryPoint
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+    from typing import Literal
+
+    import kgb
     from django.test import TestCase
 
-    MixinParent = TestCase
+    from djblets.extensions.extension import ExtensionMetadata
+
+    class MixinParent(kgb.SpyAgency, TestCase):
+        pass
 else:
     MixinParent = object
+
+
+#: Type variable for an extension.
+#:
+#: Version Added:
+#:     6.2
+_TExtension = TypeVar(
+    '_TExtension',
+    bound=Extension,
+    default=Extension,
+)
+
+
+#: Type variable for an extension being set up during a test run.
+#:
+#: Version Added:
+#:     6.2
+_TSetupExtension = TypeVar(
+    '_TSetupExtension',
+    bound=Extension,
+    default=Extension,
+)
 
 
 class DefaultTestsExtensionManager(ExtensionManager):
@@ -30,7 +63,7 @@ class DefaultTestsExtensionManager(ExtensionManager):
     """
 
 
-class ExtensionTestCaseMixin(MixinParent):
+class ExtensionTestCaseMixin(Generic[_TExtension], MixinParent):
     """Unit tests mixin for more easily testing extensions.
 
     This will do the hard work of creating the fake registration information
@@ -45,32 +78,30 @@ class ExtensionTestCaseMixin(MixinParent):
     to.
 
     Version Changed:
+        6.2:
+        This is now a generic, allowing :py:attr:`extension_class` and
+        :py:attr:`extension` to accurately represent the extension class being
+        tested.
+
+    Version Changed:
         2.3:
         Extensions and extension managers are now cleaned up and removed after
         test runs.
 
         Subclasses can more easily set up default extension state, or create
         new extensions as needed.
-
-    Attributes:
-        extension_mgr (djblets.extensions.manager.ExtensionManager):
-            The extension manager owning the extension. Tests can use this to
-            manually enable/disable the extension, if needed.
-
-        extension (djblets.extensions.extension.Extension):
-            The extension instance being tested.
     """
 
     #: The extension class to test.
-    extension_class = None
+    extension_class: (type[_TExtension] | None) = None
 
     #: Optional metadata to use for the extension information.
-    extension_metadata = {
+    extension_metadata: ExtensionMetadata = {
         'Version': '1.0',
     }
 
     #: Optional package name to use for the extension information.
-    extension_package_name = 'TestPackage'
+    extension_package_name: str = 'TestPackage'
 
     #: Whether to enable the extension by default.
     #:
@@ -79,7 +110,7 @@ class ExtensionTestCaseMixin(MixinParent):
     #:
     #: Type:
     #:     bool
-    extension_enable_by_default = True
+    extension_enable_by_default: bool = True
 
     #: The default extension manager to use if one is not instantiated.
     #:
@@ -91,7 +122,8 @@ class ExtensionTestCaseMixin(MixinParent):
     #:
     #: Type:
     #:     type
-    default_extension_manager_cls = DefaultTestsExtensionManager
+    default_extension_manager_cls: type[ExtensionManager] = \
+        DefaultTestsExtensionManager
 
     #: Whether to allow use of an existing registered extension manager.
     #:
@@ -103,14 +135,25 @@ class ExtensionTestCaseMixin(MixinParent):
     #:
     #: Type:
     #:     bool
-    allow_existing_extension_manager = True
+    allow_existing_extension_manager: bool = True
 
     ######################
     # Instance variables #
     ######################
 
-    #: The extension manager instance.
+    #: The extension instance being tested.
+    extension: _TExtension | None
+
+    #: The extension manager owning the extension.
+    #:
+    #: Tests can use this to manually enable/disable the extension, if needed.
     extension_mgr: ExtensionManager | None
+
+    #: The custom extension classes set up during this test run.
+    _extension_classes: weakref.WeakSet[type[Extension]]
+
+    #: The custom extension instances set up during this test run.
+    _extension_instances: weakref.WeakSet[Extension]
 
     def setUp(self) -> None:
         """Set up the test case."""
@@ -118,17 +161,17 @@ class ExtensionTestCaseMixin(MixinParent):
 
         self.extension_mgr = self.get_extension_manager()
 
-        self._extension_classes = []
-        self._extension_instances = []
-        self._extensions = []
+        self._extension_classes = weakref.WeakSet()
+        self._extension_instances = weakref.WeakSet()
         self._orig_extension_managers = set(get_extension_managers())
 
-        if self.extension_class is not None:
+        if (extension_class := self.extension_class) is not None:
             self.extension = self.setup_extension(
-                extension_cls=self.extension_class,
+                extension_cls=extension_class,
                 package_name=self.extension_package_name,
                 metadata=self.extension_metadata,
-                enable=self.extension_enable_by_default)
+                enable=self.extension_enable_by_default,
+            )
         else:
             self.extension = None
 
@@ -137,6 +180,32 @@ class ExtensionTestCaseMixin(MixinParent):
         super().tearDown()
 
         self.reset_extensions()
+
+    def get_extension(self) -> _TExtension:
+        """Return the extension instance used for testing.
+
+        If the instance is set, it will be returned. Otherwise, an
+        assertion error will be raised.
+
+        Version Added:
+            6.2
+
+        Returns:
+            djblets.extensions.extension.Extension:
+            The extension instance.
+
+        Raises:
+            AssertionError:
+                The extension instance is ``None``.
+        """
+        if (extension := self.extension) is not None:
+            return extension
+
+        class_name = type(self).__name__
+
+        raise self.failureException(
+            f'{class_name}.extension is currently None'
+        )
 
     def reset_extensions(self) -> None:
         """Unregister and clean up all extensions and extension managers.
@@ -151,10 +220,10 @@ class ExtensionTestCaseMixin(MixinParent):
         Version Added:
             2.3
         """
-        for extension_ref in self._extension_instances:
-            extension = extension_ref()
+        extension_mgr: ExtensionManager | None
 
-            if extension is not None and getattr(extension, 'info', None):
+        for extension in self._extension_instances:
+            if getattr(extension, 'info', None):
                 extension_mgr = extension.extension_manager
 
                 if extension.info.enabled:
@@ -176,31 +245,38 @@ class ExtensionTestCaseMixin(MixinParent):
             extension_mgr.clear_sync_cache()
             extension_mgr.shutdown()
 
-            for extension_cls_ref in self._extension_classes:
-                extension_cls = extension_cls_ref()
-
-                if (extension_cls is not None and
-                    extension_cls.id in extension_mgr._extension_classes):
-                    del extension_mgr._extension_classes.pop[extension_cls.id]
-                    del self._extension_classes[extension_cls.id]
-                    break
-
             _extension_managers.pop(id(extension_mgr), None)
 
-        self._extension_classes = []
-        self._extension_instances = []
-        self._extensions = []
+        self._extension_classes = weakref.WeakSet()
+        self._extension_instances = weakref.WeakSet()
         self._orig_extension_managers = set(get_extension_managers())
         self.extension_mgr = None
         self.extension = None
 
     @contextmanager
-    def scanned_extensions(self, extension_classes=[], extension_mgr=None):
+    @deprecate_non_keyword_only_args(RemovedInDjblets80Warning)
+    def scanned_extensions(
+        self,
+        extension_classes: (
+            Sequence[
+                type[Extension] |
+                tuple[type[Extension], str]
+            ] |
+            None
+        ) = None,
+        *,
+        extension_mgr: (ExtensionManager | None) = None,
+    ) -> Iterator[None]:
         """Make the specified extension classes available for scanning.
 
         This should be called before calling :py:meth:`ExtensionManager.load()
         <djblets.extensions.manager.ExtensionManager.load>` in order to ensure
         the specified list of extension classes are available to be scanned.
+
+        Version Changed:
+            6.2:
+            ``extension_mgr`` is now keyword-only. Support for passing as a
+            positional argument will be removed in Djblets 8.
 
         Version Added:
             2.3
@@ -232,10 +308,10 @@ class ExtensionTestCaseMixin(MixinParent):
 
         assert extension_mgr is not None
 
-        def _entrypoint_iterator(_self):
-            results = []
+        def _entrypoint_iterator(_self) -> Sequence[FakeEntryPoint]:
+            results: list[FakeEntryPoint] = []
 
-            for entry in extension_classes:
+            for entry in extension_classes or []:
                 if isinstance(entry, tuple):
                     extension_cls, package_name = entry
                 else:
@@ -260,12 +336,88 @@ class ExtensionTestCaseMixin(MixinParent):
         finally:
             spy.unspy()
 
-    def setup_extension(self,
-                        extension_cls=None,
-                        package_name=None,
-                        metadata=None,
-                        enable=True,
-                        extension_mgr=None):
+    @overload
+    def setup_extension(
+        self,
+        extension_cls: None = ...,
+        *,
+        package_name: (str | None) = ...,
+        metadata: (ExtensionMetadata | None) = ...,
+        enable: Literal[True] = ...,
+        extension_mgr: (ExtensionManager | None) = ...,
+    ) -> _TExtension:
+        ...
+
+    @overload
+    def setup_extension(
+        self,
+        extension_cls: None = ...,
+        *,
+        package_name: (str | None) = ...,
+        metadata: (ExtensionMetadata | None) = ...,
+        enable: Literal[False],
+        extension_mgr: (ExtensionManager | None) = ...,
+    ) -> None:
+        ...
+
+    @overload
+    def setup_extension(
+        self,
+        extension_cls: None = ...,
+        *,
+        package_name: (str | None) = ...,
+        metadata: (ExtensionMetadata | None) = ...,
+        enable: bool,
+        extension_mgr: (ExtensionManager | None) = ...,
+    ) -> _TExtension | None:
+        ...
+
+    @overload
+    def setup_extension(
+        self,
+        extension_cls: type[_TSetupExtension],
+        *,
+        package_name: (str | None) = ...,
+        metadata: (ExtensionMetadata | None) = ...,
+        enable: Literal[True] = ...,
+        extension_mgr: (ExtensionManager | None) = ...,
+    ) -> _TSetupExtension:
+        ...
+
+    @overload
+    def setup_extension(
+        self,
+        extension_cls: type[_TSetupExtension],
+        *,
+        package_name: (str | None) = ...,
+        metadata: (ExtensionMetadata | None) = ...,
+        enable: Literal[False],
+        extension_mgr: (ExtensionManager | None) = ...,
+    ) -> None:
+        ...
+
+    @overload
+    def setup_extension(
+        self,
+        extension_cls: type[_TSetupExtension],
+        *,
+        package_name: (str | None) = ...,
+        metadata: (ExtensionMetadata | None) = ...,
+        enable: bool,
+        extension_mgr: (ExtensionManager | None) = ...,
+    ) -> _TSetupExtension | None:
+        ...
+
+    @deprecate_non_keyword_only_args(RemovedInDjblets80Warning)
+    def setup_extension(
+        self,
+        extension_cls: (type[Extension] | None) = None,
+        *,
+        package_name: (str | None) = None,
+        metadata: (ExtensionMetadata | None) = None,
+        enable: bool = True,
+        extension_mgr: (ExtensionManager | None) = None,
+    ) -> Extension | None:
         """Set up a new extension instance.
 
         This will construct an new extension of the provided type with the
@@ -273,6 +425,12 @@ class ExtensionTestCaseMixin(MixinParent):
 
         The extension will be registered in the extension manager, and cleaned
         up when the unit test has finished.
+
+        Version Changed:
+            6.2:
+            All arguments other than ``extension_cls`` are now keyword-only.
+            Support for those as positional arguments will be removed in
+            Djblets 8.
 
         Version Added:
             2.3
@@ -283,7 +441,7 @@ class ExtensionTestCaseMixin(MixinParent):
 
                 Defaults to :py:attr:`extension_class`.
 
-            package_name (unicode, optional):
+            package_name (str, optional):
                 The package name assigned as the owner of the extension.
 
                 Defaults to :py:attr:`extension_package_name`.
@@ -296,8 +454,7 @@ class ExtensionTestCaseMixin(MixinParent):
             enable (bool, optional):
                 Whether to enable the extension.
 
-                If not enabled, an instance will still be returned, but it
-                won't be registered as enabled in the extension manager.
+                If not enabled, ``None`` will be returned.
 
             extension_mgr (djblets.extensions.manager.ExtensionManager,
                            optional):
@@ -309,6 +466,11 @@ class ExtensionTestCaseMixin(MixinParent):
             djblets.extensions.extension.Extension:
             The extension instance, if enabling. Otherwise, ``None`` will be
             returned.
+
+        Raises:
+            ValueError:
+                One or more values were not provided or extension state
+                was missing. Details will be in the error message.
         """
         if extension_cls is None:
             extension_cls = self.extension_class
@@ -334,6 +496,7 @@ class ExtensionTestCaseMixin(MixinParent):
                 % extension_cls)
 
         extension_mgr = extension_mgr or self.extension_mgr
+        assert extension_mgr is not None
 
         # We want to override all the information, even if a previous test
         # already set it. The metadata may be different, and the registration
@@ -355,19 +518,20 @@ class ExtensionTestCaseMixin(MixinParent):
         # We're going to manually inject the extension, instead of calling
         # load(), since it might not be found otherwise.
         extension_mgr._extension_classes[extension_id] = extension_cls
-        self._extension_classes.append(weakref.ref(extension_cls))
+        self._extension_classes.add(extension_cls)
 
         if enable:
             extension = extension_mgr.enable_extension(extension_id)
             assert extension is not None
+            assert isinstance(extension, extension_cls)
 
-            self._extension_instances.append(weakref.ref(extension))
+            self._extension_instances.add(extension)
         else:
             extension = None
 
         return extension
 
-    def get_extension_manager(self):
+    def get_extension_manager(self) -> ExtensionManager:
         """Return the extension manager used for the tests.
 
         Subclasses may want to override this to pick a specific extension
@@ -388,7 +552,7 @@ class ExtensionTestCaseMixin(MixinParent):
             djblets.extensions.manager.ExtensionManager:
             The extension manager used for tests.
         """
-        extension_manager = None
+        extension_manager: (ExtensionManager | None) = None
 
         if self.allow_existing_extension_manager:
             try:
