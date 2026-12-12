@@ -6,6 +6,7 @@ import kgb
 from django.test import override_settings
 
 from djblets.extensions.extension import Extension
+from djblets.extensions.middleware import ExtensionsMiddleware
 from djblets.extensions.testing import ExtensionTestCaseMixin
 from djblets.testing.testcases import TestCase
 
@@ -43,3 +44,29 @@ class MiddlewareTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         self.setup_extension(MyTestExtension)
         self.client.get('/')
         self.assertSpyCalled(Middleware.__call__)
+
+    def test_check_expired_with_expired(self) -> None:
+        """Testing ExtensionsMiddleware._check_expired with expired extension
+        state performs a standard load
+        """
+        extension_mgr = self.extension_mgr
+        assert extension_mgr is not None
+
+        self.setup_extension(MyTestExtension)
+
+        self.spy_on(
+            extension_mgr.is_expired,
+            op=kgb.SpyOpReturn(True),
+        )
+        self.spy_on(
+            extension_mgr.load,
+            call_original=False,
+        )
+
+        middleware = ExtensionsMiddleware(lambda request: None)
+        middleware._check_expired()
+
+        self.assertSpyCalledOnceWith(
+            extension_mgr.load,
+            full_reload=False,
+        )

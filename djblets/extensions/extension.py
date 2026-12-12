@@ -667,7 +667,7 @@ class ExtensionInfo:
         self,
         ext_class: type[Extension],
         package_name: str,
-        metadata: (dict[str, Any] | None) = None,
+        metadata: (ExtensionMetadata | None) = None,
     ) -> None:
         """Instantiate the ExtensionInfo using metadata and an extension class.
 
@@ -719,22 +719,25 @@ class ExtensionInfo:
         self.apps_registered = False
         self.context_processors_registered = False
 
-        metadata = metadata or {}
+        if metadata is None:
+            norm_metadata = {}
+        else:
+            norm_metadata = dict(metadata)
 
         # Set information from the provided metadata.
         if ext_class.metadata is not None:
-            metadata.update(ext_class.metadata)
+            norm_metadata.update(ext_class.metadata)
 
-        self.metadata = metadata
-        self.name = metadata.get('Name', package_name)
-        self.version = metadata.get('Version')
-        self.summary = metadata.get('Summary')
-        self.description = metadata.get('Description')
-        self.author = metadata.get('Author')
-        self.author_email = metadata.get('Author-email')
-        self.license = metadata.get('License')
-        self.url = metadata.get('Home-page')
-        self.author_url = metadata.get('Author-home-page', self.url)
+        self.metadata = norm_metadata
+        self.name = norm_metadata.get('Name', package_name)
+        self.version = norm_metadata.get('Version')
+        self.summary = norm_metadata.get('Summary')
+        self.description = norm_metadata.get('Description')
+        self.author = norm_metadata.get('Author')
+        self.author_email = norm_metadata.get('Author-email')
+        self.license = norm_metadata.get('License')
+        self.url = norm_metadata.get('Home-page')
+        self.author_url = norm_metadata.get('Author-home-page', self.url)
 
     @cached_property
     def installed_static_version_path(self) -> str:

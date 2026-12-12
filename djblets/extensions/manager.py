@@ -17,14 +17,13 @@ import warnings
 from contextlib import contextmanager
 from importlib import import_module, reload
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import importlib_metadata
 from django.apps.registry import apps
 from django.conf import LazySettings, settings
 from django.contrib.admin.sites import AdminSite
 from django.core.files import locks
-from django.db import IntegrityError
 from django.urls import include, path, reverse
 from django.utils.module_loading import module_has_submodule
 from django.utils.translation import gettext as _
@@ -94,6 +93,17 @@ _app_registry_lock = threading.RLock()
 #: Version Added:
 #:     6.2
 _app_registry_configs: (Mapping[str, AppConfig] | None) = None
+
+
+#: The extension managers that have apps in the app registry.
+#:
+#: This is tracked separately from the list of registered extension managers,
+#: since a manager may still be in use after it's been unregistered (such as
+#: by unit tests that reuse a manager across tests).
+#:
+#: Version Added:
+#:     6.2
+_app_registry_managers: WeakSet[ExtensionManager] = WeakSet()
 
 
 class _ThreadBatchState(threading.local):
@@ -973,11 +983,21 @@ class ExtensionManager:
         This will begin looking up all extensions on the system, adding
         registration entries and enabling any that were previously enabled.
 
-        Calling this a second time will refresh the list of extensions, adding
-        any new ones and deleting old ones.
+        If the extension manager has already been loaded, additional loads
+        will bring the extensions in sync with the database and with any
+        new extensions installed on the local system. Any new or newly-enabled
+        extensions will be initialized, any removed or newly-disabled
+        extensions will be shut down, and any extensions that have had
+        settings changes will be re-initialized. Other extensions are left
+        alone.
 
         This method is designed to be thread-safe. Only one load across threads
         can occur at once.
+
+        Version Changed:
+            6.2:
+            A full reload is no longer necessary to sync the local extension
+            state to the database.
 
         Args:
             full_reload (bool, optional):
@@ -1033,7 +1053,11 @@ class ExtensionManager:
             # We're reloading everything, so nuke all the cached copies.
             self._clear_extensions()
             clear_template_caches()
-            self._load_errors = {}
+
+        # Clear any load errors. Any extensions that would have had a load
+        # error will be retried, and if it fails again, a new load error
+        # will be recorded.
+        self._load_errors = {}
 
         extension_classes = self._extension_classes
         extensions_changed: bool = False
@@ -1042,7 +1066,6 @@ class ExtensionManager:
 
         always_enabled = self._get_always_enabled_extension_ids()
         extension_instances = self._extension_instances
-        load_errors = self._load_errors
         ext_classes_to_init: list[type[Extension]] = []
         extension_ids_to_uninit: list[str] = []
         extension_ids_to_reinit: list[str] = []
@@ -1089,11 +1112,31 @@ class ExtensionManager:
                 # This extension was disabled by another process. Prepare to
                 # shut it down here.
                 extension_ids_to_uninit.append(extension_id)
-            elif extension_id in load_errors:
-                # This extension failed to load here, but was disabled by
-                # another process. It's effectively disabled here, so clear
-                # the load error.
-                del load_errors[extension_id]
+
+        # Look for any extensions that are tracked but no longer available.
+        # They may have been uninstalled or unavailable for some reason.
+        # We'll mark them to be shut down, but otherwise keep their state
+        # alone in case it's a temporary issue.
+        #
+        # Our missing extensions will be any classes we know about that
+        # weren't found.
+        #
+        # Then if there are any, only those that are currently enabled
+        # will be uninitialized.
+        missing_extension_ids = (extension_classes.keys() -
+                                 found_extensions.keys())
+
+        if missing_extension_ids:
+            extension_ids_to_uninit.extend(missing_extension_ids &
+                                           extension_instances.keys())
+
+        if extension_ids_to_uninit:
+            # Include any extensions directly or indirectly depending on the
+            # ones we're uninitializing. These will be ordered so that
+            # dependents are uninitialized first.
+            extension_ids_to_uninit = list(self._iter_dependent_ids_tree_for(
+                extension_ids_to_uninit,
+            ))
 
         if extension_ids_to_reinit:
             # Re-initialize these extensions and any that may directly or
@@ -1120,22 +1163,34 @@ class ExtensionManager:
         if extension_ids_to_uninit or extension_ids_to_reinit:
             # Shut down extensions before initializing any others, so that
             # any app registry updates can happen all at once.
-            all_extension_ids_to_uninit = self._iter_dependent_ids_tree_for(
-                extension_ids_to_uninit,
-            )
-
-            for extension_id in all_extension_ids_to_uninit:
+            for extension_id in extension_ids_to_uninit:
                 extension = extension_instances[extension_id]
 
                 self._uninit_extension(extension)
                 self._unregister_static_bundles(extension)
+
+                if ((registration := found_registrations.get(extension_id)) and
+                    registration.enabled):
+                    # This requires another extension that's being
+                    # uninitialized, and is still enabled in the database.
+                    # We'll mark this to be initialized, which will then
+                    # fail with a recorded load error due to the missing
+                    # dependency. That mirrors the behavior we'd get with
+                    # a fresh load.
+                    ext_classes_to_init.append(type(extension))
 
             # Separately, uninit any extensions that are being re-initialized,
             # but keep their static bundles registered.
             for extension_id in extension_ids_to_reinit:
                 self._uninit_extension(extension_instances[extension_id])
 
-            clear_template_caches()
+            extensions_changed = True
+
+        if missing_extension_ids:
+            # Stop tracking any extension classes we've removed.
+            for extension_id in missing_extension_ids:
+                del extension_classes[extension_id]
+
             extensions_changed = True
 
         if ext_classes_to_init:
@@ -1145,21 +1200,6 @@ class ExtensionManager:
             # errors will be recorded.
             self._init_extensions(ext_classes_to_init)
             extensions_changed = True
-
-        # At this point, if we're reloading, it's possible that the user
-        # has removed some extensions. Go through and remove any that we
-        # can no longer find.
-        #
-        # Since entries can be removed while iterating, we need to make sure
-        # we're working off of a copy.
-        for class_name in list(extension_classes.keys()):
-            if class_name not in found_extensions:
-                if class_name in self._extension_instances:
-                    self.disable_extension(class_name,
-                                           force=True)
-
-                del extension_classes[class_name]
-                extensions_changed = True
 
         # Now that we have the final list of extensions, we can set the
         # ExtensionInfo.requirements for each extension.
@@ -1182,6 +1222,7 @@ class ExtensionManager:
         settings.AJAX_SERIAL = self._gen_sync.sync_gen
 
         if extensions_changed:
+            clear_template_caches()
             self._recalculate_middleware()
 
     def _discover_extensions(
@@ -1275,16 +1316,15 @@ class ExtensionManager:
             # extensions.
             for class_name, ext_name in registrations_to_create:
                 if class_name not in found_registrations:
-                    try:
-                        registered_ext = RegisteredExtension.objects.create(
-                            class_name=class_name,
-                            enabled=class_name in enabled_by_default,
-                            name=ext_name)
-                    except IntegrityError:
-                        # An entry was created since we last looked up
-                        # anything. Fetch it from the database.
-                        registered_ext = RegisteredExtension.objects.get(
-                            class_name=class_name)
+                    # Another process may have registered this since we last
+                    # looked, so fetch it if it now exists.
+                    registered_ext = RegisteredExtension.objects.get_or_create(
+                        class_name=class_name,
+                        defaults={
+                            'enabled': class_name in enabled_by_default,
+                            'name': ext_name,
+                        },
+                    )[0]
 
                     found_registrations[class_name] = registered_ext
 
@@ -1728,6 +1768,14 @@ class ExtensionManager:
 
         extension_initialized.send_robust(
             self,
+            extension=extension,
+
+            # This is a legacy argument and is deprecated as of Djblets 6.2.
+            # Despite its name, this is an extension instance, not a class.
+            # New code should use ``extension``.
+            #
+            # There are no plans to remove this, but it's harmless to keep
+            # around for legacy listeners.
             ext_class=extension,
         )
 
@@ -1927,7 +1975,18 @@ class ExtensionManager:
 
         extension.info.enabled = False
 
-        extension_uninitialized.send_robust(self, ext_class=extension)
+        extension_uninitialized.send_robust(
+            self,
+            extension=extension,
+
+            # This is a legacy argument and is deprecated as of Djblets 6.2.
+            # Despite its name, this is an extension instance, not a class.
+            # New code should use ``extension``.
+            #
+            # There are no plans to remove this, but it's harmless to keep
+            # around for legacy listeners.
+            ext_class=extension,
+        )
 
         del self._extension_instances[extension.id]
         extension.__class__.instance = None
@@ -2478,7 +2537,13 @@ class ExtensionManager:
         Version Added:
             6.2
         """
-        _sync_shared_app_registry()
+        with _app_registry_lock:
+            if self._app_extension_ids:
+                _app_registry_managers.add(self)
+            else:
+                _app_registry_managers.discard(self)
+
+            _sync_shared_app_registry()
 
         # If in a batch, mark that an app registry sync is no longer needed.
         batch_state = self._batch_state
@@ -2937,7 +3002,7 @@ def _sync_shared_app_registry() -> None:
 
         has_extension_apps = any(
             extension_manager._app_extension_ids
-            for extension_manager in get_extension_managers()
+            for extension_manager in _app_registry_managers
         )
 
         if has_extension_apps:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -15,7 +16,8 @@ import kgb
 from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import connection
+from django.db import connection, transaction
+from django.db.models import Q
 from django.template import Context, Template, TemplateSyntaxError
 from django.test.utils import override_settings
 from django_assert_queries import assert_queries
@@ -33,9 +35,12 @@ from djblets.extensions.manager import (ExtensionManager,
                                         logger as manager_logger)
 from djblets.extensions.models import RegisteredExtension
 from djblets.extensions.testing import ExtensionTestCaseMixin
+from djblets.extensions.tests.base import FakeEntryPoint
 from djblets.testing.testcases import TestCase
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from django_assert_queries import ExpectedQuery
 
 
@@ -285,11 +290,16 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         self.assertFalse(RegisteredExtension.objects.exists())
 
         # Perform a scan with an extension that has never been registered.
-        # This should fetch all registrations once, and then create the new
-        # one.
+        # This should fetch all registrations once, check for the new one,
+        # and then create it.
         queries: list[ExpectedQuery] = [
             {
                 'model': RegisteredExtension,
+            },
+            {
+                'model': RegisteredExtension,
+                'where': Q(class_name=f'{__name__}.MyTestExtension'),
+                'limit': 21,  # Django default that may change.
             },
             {
                 'model': RegisteredExtension,
@@ -315,6 +325,51 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
             },
         )
         self.assertEqual(extension_mgr._extension_instances, {})
+
+    def test_load_with_new_extension_newly_registered_in_db(self) -> None:
+        """Testing ExtensionManager.load with a newly-discovered extension
+        registered by another process during the load
+        """
+        extension_mgr = self.extension_mgr
+        assert extension_mgr is not None
+
+        self.assertFalse(RegisteredExtension.objects.exists())
+
+        # Simulate another process registering the extension after we've
+        # fetched the registrations, but before we create the new one.
+        @self.spy_for(extension_mgr._get_enabled_by_default_extension_ids)
+        def _get_enabled_by_default_extension_ids(
+            _self: ExtensionManager,
+        ) -> set[str]:
+            RegisteredExtension.objects.create(
+                class_name=MyTestExtension.id,
+                enabled=True,
+                name=self.extension_package_name,
+            )
+
+            return set()
+
+        with transaction.atomic():
+            with self.scanned_extensions([MyTestExtension]):
+                extension_mgr.load()
+
+            # The transaction should still be usable.
+            registration = RegisteredExtension.objects.get()
+
+        self.assertEqual(registration.class_name, MyTestExtension.id)
+        self.assertTrue(registration.enabled)
+        self.assertEqual(MyTestExtension.registration, registration)
+
+        self.assertEqual(
+            extension_mgr._extension_classes,
+            {
+                MyTestExtension.id: MyTestExtension,
+            },
+        )
+        self.assertEqual(
+            list(extension_mgr._extension_instances),
+            [MyTestExtension.id],
+        )
 
     def test_load_with_removed_extension(self) -> None:
         """Testing ExtensionManager.load with an extension no longer available
@@ -379,6 +434,64 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
             },
         )
 
+    def test_load_with_removed_failed_extension(self) -> None:
+        """Testing ExtensionManager.load with an extension that failed to
+        load and is no longer available
+        """
+        extension_mgr = self.extension_mgr
+        assert extension_mgr is not None
+
+        # Set up an extension that's not enabled locally, but is enabled in
+        # the database.
+        self.setup_extension(
+            MyTestExtension,
+            enable=False,
+        )
+
+        registration = MyTestExtension.registration
+        registration.enabled = True
+        registration.save(update_fields=('enabled',))
+
+        # Simulate a failure to initialize that extension.
+        self.spy_on(
+            MyTestExtension.initialize,
+            owner=MyTestExtension,
+            op=kgb.SpyOpRaise(Exception('Oh no')),
+        )
+
+        with self.assertLogs() as logs:
+            # That failure should trigger a load error here.
+            with self.scanned_extensions([MyTestExtension]):
+                extension_mgr.load()
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertRegex(
+            logs.output[0],
+            r'ERROR:djblets\.extensions\.manager:Unable to initialize '
+            r'extension %s: Oh no\n'
+            r'Traceback \(most recent call last\):\n.+'
+            % re.escape(repr(MyTestExtension))
+        )
+
+        self.assertEqual(
+            set(extension_mgr._load_errors.keys()),
+            {MyTestExtension.id},
+        )
+        self.assertRegex(
+            extension_mgr._load_errors[MyTestExtension.id],
+            r'Oh no\n\n'
+            r'Traceback \(most recent call last\):\n.+'
+        )
+
+        # Now load without the extension being available. Its load error
+        # should be gone.
+        with self.scanned_extensions([]):
+            extension_mgr.load()
+
+        self.assertEqual(extension_mgr._extension_classes, {})
+        self.assertEqual(extension_mgr._extension_instances, {})
+        self.assertEqual(extension_mgr._load_errors, {})
+
     def test_load_with_removed_requirement(self) -> None:
         """Testing ExtensionManager.load with a required extension no longer
         available
@@ -414,7 +527,7 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
 
         # Now perform a scan with only the dependent extension available.
         # The required extension should be removed, and the dependent
-        # extension should be disabled along with it.
+        # extension should be shut down along with it.
         with self.assertLogs(manager_logger, level='WARNING') as logs:
             with self.scanned_extensions([DependentExtension1]):
                 extension_mgr.load()
@@ -427,16 +540,220 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         )
         self.assertEqual(extension_mgr._extension_instances, {})
         self.assertEqual(DependentExtension1.info.requirements, [])
-        self.assertFalse(DependentExtension1.registration.enabled)
+        self.assertEqual(
+            extension_mgr._load_errors,
+            {
+                DependentExtension1.id: (
+                    f'Required extension {MyTestExtension.id} is not '
+                    f'installed.'
+                ),
+            },
+        )
+
+        self.assertEqual(
+            list(
+                RegisteredExtension.objects
+                .filter(class_name__in=[
+                    MyTestExtension.id,
+                    DependentExtension1.id,
+                ])
+                .values_list('class_name', 'enabled')
+            ),
+            [
+                (DependentExtension1.id, True),
+                (MyTestExtension.id, True),
+            ],
+        )
 
         self.assertEqual(
             logs.output,
             [
+                f'ERROR:djblets.extensions.manager:Unable to initialize '
+                f'extension {DependentExtension1.id}: Required extension '
+                f'{MyTestExtension.id} is not installed.',
+
                 f'WARNING:djblets.extensions.manager:Extension '
                 f'{DependentExtension1.id} requires extension '
                 f'{MyTestExtension.id}, which is not installed.',
             ],
         )
+
+    def test_load_with_removed_extension_failing_import(self) -> None:
+        """Testing ExtensionManager.load with an extension that can no longer
+        be imported, and then becomes available again
+        """
+        class BrokenEntryPoint(FakeEntryPoint):
+            name = 'MyTestExtension'
+            value = f'{__module__}:MyTestExtension'
+
+            def load(self) -> Any:
+                raise ImportError('Oh no')
+
+        extension_mgr = self.extension_mgr
+        assert extension_mgr is not None
+
+        extension1 = self.setup_extension(MyTestExtension)
+        extension2 = self.setup_extension(DependentExtension1)
+
+        assert extension1 is not None
+        assert extension2 is not None
+
+        all_ext_classes = (
+            MyTestExtension,
+            DependentExtension1,
+        )
+
+        # Perform an initial scan to set up the database and extension state
+        # for our loaded extensions.
+        with self.scanned_extensions(all_ext_classes):
+            extension_mgr.load()
+
+        # Simulate MyTestExtension failing to import.
+        package_name = self.extension_package_name
+
+        broken_entrypoint = BrokenEntryPoint(
+            MyTestExtension,
+            project_name=package_name,
+        )
+
+        entrypoint_iterator_spy = self.spy_on(
+            extension_mgr._entrypoint_iterator,
+            op=kgb.SpyOpReturn([
+                broken_entrypoint,
+                FakeEntryPoint(
+                    DependentExtension1,
+                    project_name=package_name,
+                ),
+            ]),
+        )
+        self.spy_on(extension_mgr._uninstall_extension)
+
+        with self.assertLogs(manager_logger) as logs:
+            extension_mgr.load()
+
+        entrypoint_iterator_spy.unspy()
+
+        # Both extensions should be uninitialized but not uninstalled.
+        self.assertSpyNotCalled(extension_mgr._uninstall_extension)
+
+        self.assertIsNone(MyTestExtension.instance)
+        self.assertIsNone(DependentExtension1.instance)
+        self.assertFalse(extension1.info.enabled)
+        self.assertFalse(extension2.info.enabled)
+
+        self.assertEqual(
+            extension_mgr._extension_classes,
+            {
+                DependentExtension1.id: DependentExtension1,
+            },
+        )
+        self.assertEqual(extension_mgr._extension_instances, {})
+
+        # There should be load errors for both the extension's import error
+        # and the dependent's inability to be enabled due to this extension.
+        load_errors = extension_mgr._load_errors
+
+        self.assertEqual(
+            set(load_errors.keys()),
+            {
+                MyTestExtension.id,
+                DependentExtension1.id,
+            },
+        )
+        self.assertRegex(
+            load_errors[MyTestExtension.id],
+            r'^Oh no\n\nTraceback \(most recent call last\):\n.+',
+        )
+        self.assertEqual(
+            load_errors[DependentExtension1.id],
+            f'Required extension {MyTestExtension.id} is not installed.',
+        )
+
+        self.assertEqual(len(logs.output), 3)
+        self.assertTrue(logs.output[0].startswith(
+            f'ERROR:djblets.extensions.manager:Error loading extension '
+            f'{broken_entrypoint.name}: Oh no\n'
+        ))
+        self.assertEqual(
+            logs.output[1:],
+            [
+                f'ERROR:djblets.extensions.manager:Unable to initialize '
+                f'extension {DependentExtension1.id}: Required extension '
+                f'{MyTestExtension.id} is not installed.',
+
+                f'WARNING:djblets.extensions.manager:Extension '
+                f'{DependentExtension1.id} requires extension '
+                f'{MyTestExtension.id}, which is not installed.',
+            ],
+        )
+
+        # The registrations shouldn't have been updated.
+        self.assertEqual(
+            list(
+                RegisteredExtension.objects
+                .filter(class_name__in=[
+                    ext_class.id
+                    for ext_class in all_ext_classes
+                ])
+                .values_list('class_name', 'enabled')
+            ),
+            [
+                (DependentExtension1.id, True),
+                (MyTestExtension.id, True),
+            ],
+        )
+        self.assertTrue(
+            RegisteredExtension.objects
+            .get(class_name=MyTestExtension.id)
+            .installed
+        )
+
+        # Now make the extension available again. Both should come back.
+        with self.scanned_extensions(all_ext_classes):
+            extension_mgr.load()
+
+        new_extension1 = extension_mgr.get_enabled_extension(
+            MyTestExtension.id)
+        new_extension2 = extension_mgr.get_enabled_extension(
+            DependentExtension1.id)
+
+        self.assertIsNotNone(new_extension1)
+        self.assertIsNotNone(new_extension2)
+        self.assertEqual(extension_mgr._load_errors, {})
+
+    def test_load_with_extension_newly_enabled_in_db(self) -> None:
+        """Testing ExtensionManager.load with an extension newly enabled in
+        the database
+        """
+        extension_mgr = self.extension_mgr
+        assert extension_mgr is not None
+
+        self.setup_extension(
+            MyTestExtension,
+            enable=False,
+        )
+
+        # Mark the extension as enabled in the database.
+        RegisteredExtension.objects.filter(
+            class_name=MyTestExtension.id,
+        ).update(enabled=True)
+
+        self.spy_on(manager_mod.clear_template_caches)
+
+        with self.scanned_extensions([MyTestExtension]):
+            extension_mgr.load()
+
+        extension = extension_mgr.get_enabled_extension(MyTestExtension.id)
+
+        self.assertIsNotNone(extension)
+        self.assertEqual(
+            extension_mgr._extension_instances,
+            {
+                MyTestExtension.id: extension,
+            },
+        )
+
+        self.assertSpyCalled(manager_mod.clear_template_caches)
 
     def test_load_with_extension_newly_disabled_in_db(self) -> None:
         """Testing ExtensionManager.load with an extension newly-disabled in
@@ -489,7 +806,8 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         # entire dependency tree shut down in the proper dependency order
         # before shutting down extension1. Extension2 should stay running
         # without being re-initialized.
-        with self.scanned_extensions([DependentExtension1,
+        with self.assertLogs(manager_logger) as logs, \
+             self.scanned_extensions([DependentExtension1,
                                       DependentExtension2,
                                       DependentExtension3,
                                       MyTestExtension,
@@ -535,10 +853,41 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         self.assertIsNone(DependentExtension3.instance)
         self.assertFalse(extension5.info.enabled)
 
-        # Check the extension manager state.
-        self.assertEqual(extension_mgr._load_errors, {})
+        # Check the extension manager state. The dependents are still
+        # enabled in the database and should have load errors.
+        self.assertEqual(
+            extension_mgr._load_errors,
+            {
+                DependentExtension1.id: (
+                    f'Required extension {MyTestExtension.id} is not enabled.'
+                ),
+                DependentExtension2.id: (
+                    f'Required extension {MyTestExtension.id} is not enabled.'
+                ),
+                DependentExtension3.id: (
+                    f'Required extension {MyTestExtension.id} is not enabled.'
+                ),
+            },
+        )
         self.assertEqual(extension_mgr._app_extension_ids,
                          {MyTestExtension2.id})
+
+        self.assertEqual(
+            logs.output,
+            [
+                f'ERROR:djblets.extensions.manager:Unable to initialize '
+                f'extension {DependentExtension1.id}: Required extension '
+                f'{MyTestExtension.id} is not enabled.',
+
+                f'ERROR:djblets.extensions.manager:Unable to initialize '
+                f'extension {DependentExtension3.id}: Required extension '
+                f'{MyTestExtension.id} is not enabled.',
+
+                f'ERROR:djblets.extensions.manager:Unable to initialize '
+                f'extension {DependentExtension2.id}: Required extension '
+                f'{MyTestExtension.id} is not enabled.',
+            ],
+        )
 
         # Check the registration in the database.
         registration = RegisteredExtension.objects.get(
@@ -763,6 +1112,78 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
                              old_instances[ext_class.id])
 
         self.assertEqual(extension_mgr._load_errors, {})
+
+    def test_load_with_settings_changed_in_db_and_requirement_disabled(
+        self,
+    ) -> None:
+        """Testing ExtensionManager.load with extension settings changed in
+        the database and its required extension newly-disabled
+        """
+        extension_mgr = self.extension_mgr
+        assert extension_mgr is not None
+
+        all_ext_classes = [
+            MyTestExtension,
+            DependentExtension1,
+        ]
+
+        for ext_class in all_ext_classes:
+            self.setup_extension(ext_class)
+
+        # Perform an initial scan to set up the database and extension state
+        # for our loaded extensions.
+        with self.scanned_extensions(all_ext_classes):
+            extension_mgr.load()
+
+        # Disable the required extension and change the dependent extension's
+        # settings.
+        RegisteredExtension.objects.filter(
+            class_name=MyTestExtension.id,
+        ).update(enabled=False)
+
+        RegisteredExtension.objects.filter(
+            class_name=DependentExtension1.id,
+        ).update(settings={
+            **DependentExtension1.registration.settings,
+            'test-key': 'test-value',
+        })
+
+        uninit_extension_spy = self.spy_on(extension_mgr._uninit_extension)
+
+        with self.assertLogs(manager_logger) as logs, \
+             self.scanned_extensions(all_ext_classes):
+            extension_mgr.load()
+
+        # The dependent extension should only have been shut down once.
+        self.assertEqual(
+            [
+                type(call.args[0])
+                for call in uninit_extension_spy.calls
+            ],
+            [
+                DependentExtension1,
+                MyTestExtension,
+            ],
+        )
+
+        self.assertEqual(extension_mgr._extension_instances, {})
+        self.assertEqual(
+            extension_mgr._load_errors,
+            {
+                DependentExtension1.id: (
+                    f'Required extension {MyTestExtension.id} is not '
+                    f'enabled.'
+                ),
+            },
+        )
+        self.assertEqual(
+            logs.output,
+            [
+                f'ERROR:djblets.extensions.manager:Unable to initialize '
+                f'extension {DependentExtension1.id}: Required extension '
+                f'{MyTestExtension.id} is not enabled.',
+            ],
+        )
 
     def test_load_with_settings_saved_locally(self) -> None:
         """Testing ExtensionManager.load with extension settings saved in
@@ -2829,6 +3250,53 @@ class ExtensionManagerTests(kgb.SpyAgency, ExtensionTestCaseMixin, TestCase):
         self.assertIsNone(manager_mod._app_registry_configs)
         self.assertEqual(extension_mgr1._app_extension_ids, set())
         self.assertEqual(extension_mgr2._app_extension_ids, set())
+
+    def test_enable_extension_with_unregistered_manager(self) -> None:
+        """Testing ExtensionManager.enable_extension with an extension
+        manager no longer in the list of extension managers updates the app
+        registry
+        """
+        class MyTestExtension1(Extension):
+            apps = [
+                'djblets.extensions.tests.apps.model_tests',
+            ]
+
+        # Simulate a manager that's still in use after being unregistered.
+        extension_mgr = ExtensionManager('test-unregister')
+        self.addCleanup(lambda: extension_mgr.shutdown())
+
+        popped_extension_mgr = manager_mod._extension_managers.pop(
+            id(extension_mgr),
+        )
+        self.assertIs(popped_extension_mgr, extension_mgr)
+        self.assertNotIn(extension_mgr, get_extension_managers())
+
+        stored_app_configs = apps.stored_app_configs
+        stack_size = len(stored_app_configs)
+
+        # Enable the extension. Its apps should be in the registry.
+        extension = self.setup_extension(
+            MyTestExtension1,
+            extension_mgr=extension_mgr,
+        )
+        assert extension is not None
+
+        self.assertTrue(apps.is_installed(
+            'djblets.extensions.tests.apps.model_tests',
+        ))
+        self.assertEqual(len(stored_app_configs), stack_size + 1)
+        self.assertIs(manager_mod._app_registry_configs, apps.app_configs)
+        self.assertIn(extension_mgr, manager_mod._app_registry_managers)
+
+        # Disable the extension. Our entry should be gone.
+        extension_mgr.disable_extension(extension.id)
+
+        self.assertFalse(apps.is_installed(
+            'djblets.extensions.tests.apps.model_tests',
+        ))
+        self.assertEqual(len(stored_app_configs), stack_size)
+        self.assertIsNone(manager_mod._app_registry_configs)
+        self.assertNotIn(extension_mgr, manager_mod._app_registry_managers)
 
     def test_enable_extension_with_app_error(self) -> None:
         """Testing ExtensionManager.enable_extension with an error installing
