@@ -1,9 +1,12 @@
 """Unit tests for djblets.util.templatetags.djblets_forms."""
 
 import os
+import shutil
+import tempfile
 
 from django.conf import settings
 from django.template import Context, Template
+from django.test import override_settings
 from pipeline.conf import settings as pipeline_settings
 
 from djblets.testing.testcases import TestCase
@@ -11,6 +14,19 @@ from djblets.testing.testcases import TestCase
 
 class CompressedTagsTests(TestCase):
     """Unit tests for the {% compressed_* %} template tags."""
+
+    def setUp(self) -> None:
+        """Set up a private static media directory for the test."""
+        super().setUp()
+
+        # Don't depend on the shared STATIC_ROOT. It may not exist in a fresh
+        # checkout.
+        static_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, static_root, ignore_errors=True)
+
+        settings_override = override_settings(STATIC_ROOT=static_root)
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
 
     def test_compressed_css_tag(self):
         """Testing {% compressed_css %}"""
